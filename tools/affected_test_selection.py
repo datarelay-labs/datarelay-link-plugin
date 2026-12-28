@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import os
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+
+
+DRIFT_FACTOR = 2
+DRIFT_MIN_SECONDS = 30
 
 
 class SelectionError(ValueError):
@@ -88,6 +94,36 @@ def analyze_impact(manifest: dict, changed_files: list[str]) -> Impact:
     )
 
 
+def uncovered_files(manifest: dict, impact: Impact, trigger: str) -> list[str]:
+    """Mapped changes that no scenario of this run could ever validate."""
+    covered: set[str] = set()
+    for raw in manifest.get("scenarios") or []:
+        scenario = raw or {}
+        if {trigger, "affected"} & {str(item) for item in scenario.get("triggers") or []}:
+            covered.update(str(item) for item in scenario.get("domains") or [])
+    specs = {str(key): value or {} for key, value in (manifest.get("paths") or {}).items()}
+    found = []
+    for path, patterns in impact.matched_patterns.items():
+        matched = [specs[pattern] for pattern in patterns]
+        domains = {str(item) for spec in matched for item in spec.get("domains") or []}
+        if not domains & covered and not any(spec.get("invalidates") for spec in matched):
+            found.append(path)
+    return sorted(found)
+
+
+def cost_drift(scenario: dict, elapsed: float) -> str | None:
+    """Report a declared estimate that the observed run contradicts."""
+    estimate = scenario.get("estimated_seconds")
+    if isinstance(estimate, bool) or not isinstance(estimate, int) or estimate < 1:
+        return None
+    if elapsed <= estimate * DRIFT_FACTOR or elapsed - estimate < DRIFT_MIN_SECONDS:
+        return None
+    return (
+        f"COST_DRIFT {scenario.get('id')} estimated_seconds={estimate} "
+        f"actual_seconds={elapsed:.0f} cost={scenario.get('cost') or '<undeclared>'}"
+    )
+
+
 def select_scenarios(
     manifest: dict,
     changed_files: list[str],
@@ -96,7 +132,9 @@ def select_scenarios(
     no_base: bool = False,
 ) -> tuple[list[dict], Impact]:
     impact = analyze_impact(manifest, changed_files)
-    widen = no_base or bool(impact.unmapped_files)
+    widen = no_base or bool(impact.unmapped_files) or bool(
+        uncovered_files(manifest, impact, trigger)
+    )
     selected: list[dict] = []
     seen: set[str] = set()
 
@@ -122,11 +160,12 @@ def select_scenarios(
 def changed_files(base: str) -> tuple[list[str], bool]:
     if not base:
         return [], True
+    # Deletion invalidates its old contract; a move invalidates both sides.
+    # Disable rename collapsing and Git's display quoting; preserve exact names.
     payload = subprocess.check_output(
-        ["git", "diff", "--name-only", "--diff-filter=ACMRTUXB", f"{base}...HEAD"],
-        text=True,
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD", "--"],
     )
-    return [line.strip() for line in payload.splitlines() if line.strip()], False
+    return sorted({os.fsdecode(path) for path in payload.split(b"\0") if path}), False
 
 
 def run_selected(manifest_path: Path, base: str, trigger: str) -> int:
@@ -157,11 +196,13 @@ def run_selected(manifest_path: Path, base: str, trigger: str) -> int:
             else "<none>"
         )
     )
+    uncovered = uncovered_files(manifest, impact, trigger)
     if impact.unmapped_files:
         print("UNMAPPED_CHANGED_FILES=" + ",".join(impact.unmapped_files))
-        print("AFFECTED_SELECTOR_MODE=WIDEN")
-    else:
-        print("AFFECTED_SELECTOR_MODE=" + ("WIDEN" if no_base else "MAPPED"))
+    if uncovered:
+        print("UNCOVERED_CHANGED_FILES=" + ",".join(uncovered))
+    widened = no_base or bool(impact.unmapped_files) or bool(uncovered)
+    print("AFFECTED_SELECTOR_MODE=" + ("WIDEN" if widened else "MAPPED"))
 
     if not selected:
         print("SELECTED_SCENARIOS=<none>")
@@ -178,6 +219,7 @@ def run_selected(manifest_path: Path, base: str, trigger: str) -> int:
             raise SelectionError(f"setup_command exit={completed.returncode}")
         print("PASS setup", flush=True)
 
+    drift: list[str] = []
     for scenario in selected:
         sid = str(scenario["id"])
         command = str(scenario.get("command") or "").strip()
@@ -185,10 +227,19 @@ def run_selected(manifest_path: Path, base: str, trigger: str) -> int:
             raise SelectionError(f"scenario {sid} has no command")
         print(f"=== {sid}: {scenario.get('name', sid)} ===", flush=True)
         print(f"$ {command}", flush=True)
+        started = time.monotonic()
         completed = subprocess.run(["bash", "-lc", command])
+        elapsed = time.monotonic() - started
+        print(f"SCENARIO_SECONDS {sid} {elapsed:.1f}", flush=True)
         if completed.returncode:
             raise SelectionError(f"scenario {sid} exit={completed.returncode}")
         print(f"PASS {sid}", flush=True)
+        finding = cost_drift(scenario, elapsed)
+        if finding:
+            drift.append(finding)
+
+    for finding in drift:
+        print(finding)
 
     print("AFFECTED_TESTS=PASS")
     return 0

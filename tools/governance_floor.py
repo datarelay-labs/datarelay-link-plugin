@@ -274,6 +274,9 @@ except ModuleNotFoundError as exc:
         )
 
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# Policy epochs are strictly monotonic. Historical v1 bridge normalization is retired;
+# current managed upgrades converge forward to the canonical policy epoch.
+GOVERNANCE_MIGRATION_CONTRACT_VERSION = 2
 MANAGED_EXECUTION_SURFACES = (
     "AGENTS.md",
     "tools/context_epoch.py",
@@ -286,6 +289,7 @@ PROTECTED_GOVERNANCE_SURFACES = (
 )
 GOVERNANCE_HELPER = "tools/governance_floor.py"
 GOVERNANCE_REUSABLE_WORKFLOW = ".github/workflows/governance-floor.yml"
+ADOPTION_REUSABLE_WORKFLOW = ".github/workflows/adoption-compliance.yml"
 GOVERNANCE_DEPENDENCY_MANIFEST = ".engineering/requirements-engineering-system.txt"
 ROOT_MIGRATION_MANIFEST = ".engineering/governance-migration.yaml"
 EXECUTION_PROFILE_SURFACES = (
@@ -389,6 +393,30 @@ def _policy_epoch(profile: dict[str, object], label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{label} engineering_system.policy_epoch is invalid")
     return value
+
+
+def _governance_epoch(profile: dict[str, object], label: str) -> int:
+    engineering = profile.get("engineering_system") or {}
+    value = engineering.get("governance_epoch", 0) if isinstance(engineering, dict) else 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} engineering_system.governance_epoch is invalid")
+    return value
+
+
+def _has_governance_epoch(profile: dict[str, object]) -> bool:
+    engineering = profile.get("engineering_system") or {}
+    return isinstance(engineering, dict) and "governance_epoch" in engineering
+
+
+def _governance_floor_supports_v2(root: Path, ref: str) -> bool:
+    text = _read_at(root, ref, GOVERNANCE_HELPER)
+    return bool(
+        text
+        and re.search(
+            r"(?m)^GOVERNANCE_MIGRATION_CONTRACT_VERSION\s*=\s*2\s*$",
+            text,
+        )
+    )
 
 
 def _has_durable_stage_a_bridge(
@@ -561,8 +589,11 @@ def _root_migration_reasons(
     root: Path,
     base: str,
     head: str,
-    base_epoch: int,
-    head_epoch: int,
+    base_policy_epoch: int,
+    head_policy_epoch: int,
+    base_governance_epoch: int,
+    head_governance_epoch: int,
+    base_supports_v2: bool,
     changed_paths: list[str],
     base_equivalence_paths: tuple[str, ...],
 ) -> list[str]:
@@ -578,8 +609,13 @@ def _root_migration_reasons(
         return ["GOVERNANCE_ROOT_MIGRATION_MANIFEST_INVALID"]
     if not isinstance(payload, dict):
         return ["GOVERNANCE_ROOT_MIGRATION_MANIFEST_INVALID"]
-    if payload.get("contract_version") != 1:
+    contract_version = payload.get("contract_version")
+    if contract_version not in {1, 2}:
         reasons.append("GOVERNANCE_ROOT_MIGRATION_VERSION_INVALID")
+    elif contract_version == 1 and base_supports_v2:
+        reasons.append("GOVERNANCE_ROOT_MIGRATION_V1_AFTER_V2_CUTOVER")
+    elif contract_version == 2 and not base_supports_v2:
+        reasons.append("GOVERNANCE_ROOT_MIGRATION_V2_BEFORE_CUTOVER")
     if not _root_migration_base_reconciles(
         root,
         payload.get("base_sha"),
@@ -587,10 +623,24 @@ def _root_migration_reasons(
         base_equivalence_paths,
     ):
         reasons.append("GOVERNANCE_ROOT_MIGRATION_BASE_MISMATCH")
-    if payload.get("from_policy_epoch") != base_epoch:
-        reasons.append("GOVERNANCE_ROOT_MIGRATION_FROM_EPOCH_MISMATCH")
-    if payload.get("to_policy_epoch") != head_epoch or head_epoch != base_epoch + 1:
-        reasons.append("GOVERNANCE_ROOT_MIGRATION_TO_EPOCH_INVALID")
+    if contract_version == 1:
+        if payload.get("from_policy_epoch") != base_policy_epoch:
+            reasons.append("GOVERNANCE_ROOT_MIGRATION_FROM_EPOCH_MISMATCH")
+        if (
+            payload.get("to_policy_epoch") != head_policy_epoch
+            or head_policy_epoch != base_policy_epoch + 1
+        ):
+            reasons.append("GOVERNANCE_ROOT_MIGRATION_TO_EPOCH_INVALID")
+        if head_governance_epoch != base_governance_epoch:
+            reasons.append("GOVERNANCE_ROOT_MIGRATION_V1_GOVERNANCE_EPOCH_CHANGED")
+    elif contract_version == 2:
+        if payload.get("from_governance_epoch") != base_governance_epoch:
+            reasons.append("GOVERNANCE_ROOT_MIGRATION_FROM_GENERATION_MISMATCH")
+        if (
+            payload.get("to_governance_epoch") != head_governance_epoch
+            or head_governance_epoch != base_governance_epoch + 1
+        ):
+            reasons.append("GOVERNANCE_ROOT_MIGRATION_TO_GENERATION_INVALID")
     if payload.get("requires_exact_head_validate") is not True:
         reasons.append("GOVERNANCE_ROOT_MIGRATION_VALIDATE_REQUIRED")
     if payload.get("automation_eligible") is not False:
@@ -678,6 +728,20 @@ def _uses_pin_reasons(
     return reasons
 
 
+def _pull_request_floor_reasons(workflow: dict[str, object] | None, owner: str) -> list[str]:
+    """The floor job on pull_request: the base branch's checker over the candidate's data, without secrets."""
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    job = jobs.get("governance-floor") if isinstance(jobs, dict) else None
+    if job != {
+        "if": EXPECTED_PR_CONDITION,
+        "permissions": {"contents": "read"},
+        "uses": "./" + GOVERNANCE_REUSABLE_WORKFLOW,
+        "with": {"base_sha": EXPECTED_BASE_INPUT, "head_sha": EXPECTED_HEAD_INPUT},
+    }:
+        return [f"GOVERNANCE_PULL_REQUEST_FLOOR_INVALID:{owner}"]
+    return []
+
+
 def _adopted_workflow_reasons(
     text: str | None, profile: dict[str, object]
 ) -> list[str]:
@@ -685,9 +749,10 @@ def _adopted_workflow_reasons(
     if payload is None:
         return reasons
     triggers = payload.get("on")
-    if not isinstance(triggers, dict) or "pull_request_target" not in triggers:
-        reasons.append("GOVERNANCE_WORKFLOW_TRIGGER_MISSING:pull_request_target")
-    elif not _event_unfiltered(triggers, "pull_request_target"):
+    # The pinned adoption-compliance workflow carries the floor on pull_request. The older wiring on
+    # pull_request_target may stay or go, but only trigger and job together.
+    has_target = isinstance(triggers, dict) and "pull_request_target" in triggers
+    if has_target and not _event_unfiltered(triggers, "pull_request_target"):
         reasons.append("GOVERNANCE_WORKFLOW_TRIGGER_FILTERED:pull_request_target")
     if not isinstance(triggers, dict) or "pull_request" not in triggers:
         reasons.append("GOVERNANCE_WORKFLOW_TRIGGER_MISSING:pull_request")
@@ -708,15 +773,18 @@ def _adopted_workflow_reasons(
         reasons.append("GOVERNANCE_WORKFLOW_BASELINE_INVALID")
 
     floor_job = jobs.get("governance-floor")
-    reasons.extend(
-        _uses_pin_reasons(
-            floor_job,
-            job_name="governance-floor",
-            prefix=GOVERNANCE_WORKFLOW_PREFIX,
-            baseline=baseline,
-            condition=EXPECTED_FLOOR_CONDITION,
+    if has_target:
+        reasons.extend(
+            _uses_pin_reasons(
+                floor_job,
+                job_name="governance-floor",
+                prefix=GOVERNANCE_WORKFLOW_PREFIX,
+                baseline=baseline,
+                condition=EXPECTED_FLOOR_CONDITION,
+            )
         )
-    )
+    elif floor_job is not None:
+        reasons.append("GOVERNANCE_WORKFLOW_TRIGGER_MISSING:pull_request_target")
     if isinstance(floor_job, dict):
         inputs = floor_job.get("with")
         if not isinstance(inputs, dict):
@@ -747,7 +815,7 @@ def _adopted_workflow_reasons(
     )
 
     ci_mode = str(_profile_engineering(profile).get("ci_mode") or "")
-    expected_jobs = {"governance-floor", "adoption-compliance", "enforcement-reconcile"}
+    expected_jobs = {"adoption-compliance", "enforcement-reconcile"} | ({"governance-floor"} if has_target else set())
     if ci_mode == "shared":
         expected_jobs.add("affected-tests")
         affected = jobs.get("affected-tests")
@@ -787,9 +855,9 @@ def _canonical_floor_workflow_reasons(text: str | None) -> list[str]:
     triggers = payload.get("on")
     if not isinstance(triggers, dict) or "workflow_call" not in triggers:
         reasons.append("GOVERNANCE_CANONICAL_WORKFLOW_CALL_MISSING")
-    if not isinstance(triggers, dict) or "pull_request_target" not in triggers:
-        reasons.append("GOVERNANCE_CANONICAL_TRIGGER_MISSING")
-    elif not _event_unfiltered(triggers, "pull_request_target"):
+    if isinstance(triggers, dict) and "pull_request_target" in triggers and not _event_unfiltered(
+        triggers, "pull_request_target"
+    ):
         reasons.append("GOVERNANCE_CANONICAL_TRIGGER_FILTERED")
 
     permissions = payload.get("permissions")
@@ -903,7 +971,13 @@ def _canonical_validate_reasons(text: str | None) -> list[str]:
     jobs = payload.get("jobs")
     if not isinstance(jobs, dict) or not isinstance(jobs.get("validate"), dict):
         reasons.append("GOVERNANCE_CANONICAL_VALIDATE_JOB_MISSING")
+    reasons.extend(_pull_request_floor_reasons(payload, "validate"))
     return reasons
+
+
+def _canonical_adoption_reasons(text: str | None) -> list[str]:
+    payload, reasons = _parse_workflow(text, ADOPTION_REUSABLE_WORKFLOW)
+    return reasons if payload is None else reasons + _pull_request_floor_reasons(payload, "adoption-compliance")
 
 
 def _execution_surface_reasons(path: str, content: str, profile: dict[str, object] | None = None) -> list[str]:
@@ -972,6 +1046,11 @@ def evaluate(root: Path, base_ref: str, head_ref: str) -> tuple[str, list[str], 
     head_profile = _profile(_read_at(root, head, ".engineering/project.yaml"), "head")
     base_epoch = _policy_epoch(base_profile, "base")
     head_epoch = _policy_epoch(head_profile, "head")
+    base_governance_epoch = _governance_epoch(base_profile, "base")
+    head_governance_epoch = _governance_epoch(head_profile, "head")
+    base_has_governance_epoch = _has_governance_epoch(base_profile)
+    head_has_governance_epoch = _has_governance_epoch(head_profile)
+    base_supports_v2 = _governance_floor_supports_v2(root, base)
     mode = str(_profile_engineering(head_profile).get("mode") or "")
     reasons: list[str] = []
 
@@ -1024,6 +1103,13 @@ def evaluate(root: Path, base_ref: str, head_ref: str) -> tuple[str, list[str], 
 
     if head_epoch < base_epoch:
         reasons.append(f"GOVERNANCE_POLICY_EPOCH_REGRESSION:base={base_epoch}:head={head_epoch}")
+    if head_governance_epoch < base_governance_epoch:
+        reasons.append(
+            "GOVERNANCE_GENERATION_REGRESSION:"
+            f"base={base_governance_epoch}:head={head_governance_epoch}"
+        )
+    if base_has_governance_epoch and not head_has_governance_epoch:
+        reasons.append("GOVERNANCE_EPOCH_HEAD_MISSING")
 
     epoch_guarded_surfaces = PROTECTED_GOVERNANCE_SURFACES + EPOCH_GUARDED_GOVERNANCE_SURFACES + (
         CANONICAL_EPOCH_GUARDED_GOVERNANCE_SURFACES if mode == "canonical" else ()
@@ -1043,6 +1129,7 @@ def evaluate(root: Path, base_ref: str, head_ref: str) -> tuple[str, list[str], 
         root_migration_surfaces.difference_update(pre_bridge_only)
 
     changed_root_surfaces: list[str] = []
+    changed_guarded_surfaces: list[str] = []
     for path in epoch_guarded_surfaces:
         base_content = _read_at(root, base, path)
         head_content = _read_at(root, head, path)
@@ -1050,29 +1137,64 @@ def evaluate(root: Path, base_ref: str, head_ref: str) -> tuple[str, list[str], 
             reasons.append(f"MANAGED_GOVERNANCE_PATH_MISSING:{path}")
             continue
         if base_content != head_content:
+            changed_guarded_surfaces.append(path)
             if path in root_migration_surfaces:
                 changed_root_surfaces.append(path)
-            if head_epoch == base_epoch:
+            elif head_epoch == base_epoch:
                 reasons.append(f"GOVERNANCE_SURFACE_CHANGED_WITHOUT_POLICY_EPOCH:{path}")
 
-    if changed_root_surfaces and head_epoch > base_epoch:
-        reasons.extend(
-            _root_migration_reasons(
-                root,
-                base,
-                head,
-                base_epoch,
-                head_epoch,
-                changed_root_surfaces,
-                tuple(sorted(set(epoch_guarded_surfaces))),
-            )
-        )
+    if changed_root_surfaces:
+        if base_supports_v2:
+            if head_governance_epoch == base_governance_epoch:
+                for path in changed_root_surfaces:
+                    reasons.append(
+                        f"GOVERNANCE_ROOT_SURFACE_CHANGED_WITHOUT_GENERATION:{path}"
+                    )
+            else:
+                reasons.extend(
+                    _root_migration_reasons(
+                        root,
+                        base,
+                        head,
+                        base_epoch,
+                        head_epoch,
+                        base_governance_epoch,
+                        head_governance_epoch,
+                        base_supports_v2,
+                        changed_root_surfaces,
+                        tuple(sorted(set(epoch_guarded_surfaces))),
+                    )
+                )
+        else:
+            if head_epoch == base_epoch:
+                for path in changed_root_surfaces:
+                    reasons.append(
+                        f"GOVERNANCE_ROOT_SURFACE_CHANGED_WITHOUT_POLICY_EPOCH:{path}"
+                    )
+            else:
+                reasons.extend(
+                    _root_migration_reasons(
+                        root,
+                        base,
+                        head,
+                        base_epoch,
+                        head_epoch,
+                        base_governance_epoch,
+                        head_governance_epoch,
+                        base_supports_v2,
+                        changed_root_surfaces,
+                        tuple(sorted(set(epoch_guarded_surfaces))),
+                    )
+                )
+    elif head_governance_epoch > base_governance_epoch:
+        reasons.append("GOVERNANCE_GENERATION_CHANGED_WITHOUT_ROOT_MIGRATION")
 
     if mode == "adopted":
         reasons.extend(_adopted_workflow_reasons(_read_at(root, head, ADOPTED_ENGINEERING_WORKFLOW), head_profile))
     elif mode == "canonical":
         reasons.extend(_canonical_floor_workflow_reasons(_read_at(root, head, GOVERNANCE_REUSABLE_WORKFLOW)))
         reasons.extend(_canonical_validate_reasons(_read_at(root, head, CANONICAL_VALIDATE_WORKFLOW)))
+        reasons.extend(_canonical_adoption_reasons(_read_at(root, head, ADOPTION_REUSABLE_WORKFLOW)))
     else:
         reasons.append("GOVERNANCE_PROJECT_MODE_INVALID")
 
